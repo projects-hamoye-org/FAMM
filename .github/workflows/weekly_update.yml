@@ -63,18 +63,12 @@ jobs:
           REGIONS: ${{ github.event.inputs.regions }}
         run: python pipeline/weekly_detect.py --regions "$REGIONS"
 
-      - name: Validate and append to dashboard GeoJSON
-        run: |
-          python pipeline/validate_geojson.py \
-            asm_monitoring_results.geojson \
-            data/geojson/latest_detections.geojson
-
       - name: Commit updated detections
         if: ${{ github.event_name == 'schedule' || github.event.inputs.commit_results == 'true' }}
         run: |
           git config user.name  "FAMM Bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/geojson/latest_detections.geojson
+          git add -A data/detections data/context
           if git diff --staged --quiet; then
             echo "No change in detections this week."
           else

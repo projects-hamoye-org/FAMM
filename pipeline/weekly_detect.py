@@ -8,8 +8,9 @@ clipped to the region) in Earth Engine, pulls it tile by tile straight into
 memory with computePixels, and scores 256 px windows at a 128 px stride,
 resized to 224, with MobileNetV3-Large. Windows more than half invalid are
 skipped; residual invalid pixels are zero-filled. Detections are attributed
-to a region and district with geoBoundaries ADM1/ADM2 and written as GeoJSON
-for validate_geojson.py.
+to a region and district with geoBoundaries ADM1/ADM2, flagged for forest
+reserves and river distance, and written to data/detections/ (one gzipped
+CSV per run, about six months kept) for the dashboard.
 
 Authenticates as whatever Google credentials are active (the service account
 via WIF in GitHub Actions, or your own gcloud login locally). Nothing is
@@ -22,7 +23,9 @@ Usage:
 
 import argparse
 import concurrent.futures as cf
+import csv
 import datetime
+import gzip
 import json
 import math
 import sys
@@ -47,7 +50,10 @@ PROJECT         = "famm-472015"
 CHECKPOINT_PATH = "models/mobilenetv3_best.pth"
 ADM1_PATH       = "deployment/geoBoundaries-GHA-ADM1.geojson"
 ADM2_PATH       = "deployment/geoBoundaries-GHA-ADM2.geojson"
-OUTPUT_PATH     = "asm_monitoring_results.geojson"   # validator picks this up
+DETECTIONS_DIR  = Path("data/detections")   # one gzipped CSV per run, read by the dashboard
+RUNS_LOG        = DETECTIONS_DIR / "runs.csv"
+RIVERS_PATH     = Path("data/context/rivers.geojson")
+RETENTION_DAYS  = 183                       # keep about six months of history
 
 # ── Imagery settings (match deployment/ee_export.py) ─────────────────────────
 COUNTRY = "Ghana"
@@ -55,6 +61,15 @@ GAUL    = "FAO/GAUL/2015/level1"
 BANDS   = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
 CRS     = "EPSG:32630"
 SCALE   = 10
+
+# ── Context layers, looked up in Earth Engine ────────────────────────────────
+# Forest reserves use the paper's filter (Sec. 2.2, 4ForestReserves.js). Only
+# the yes/no flag and reserve name are stored: WDPA's terms restrict
+# redistributing its polygons.
+WDPA   = "WCMC/WDPA/current/polygons"
+RIVERS = "WWF/HydroSHEDS/v1/FreeFlowingRivers"
+RIVER_SEARCH_M = 20000
+RIVER_MAX_ORDER = 6        # HydroSHEDS RIV_ORD: 1 = largest; keep the main network
 
 # ── Model settings (match deployment/deployment_inference.py) ────────────────
 CROP_SIZE          = 256   # native window, 2.56 km
@@ -71,6 +86,7 @@ TILE      = 7 * STRIDE
 FETCH     = TILE + CROP_SIZE - STRIDE
 TILE_M    = TILE * SCALE
 WORKERS   = 8
+MAX_IN_FLIGHT = 2 * WORKERS   # tiles requested or waiting to be scored at any time
 RETRIES   = 5
 MAX_FAILED_FRACTION = 0.05
 
@@ -261,7 +277,7 @@ def score_tile(model, arr, gaul_region, x0, y_top, to_lonlat, regions,
     with torch.no_grad():
         probs = F.softmax(model(batch), dim=1)[:, 1]
 
-    features = []
+    rows = []
     area_ha = (CROP_SIZE * SCALE) ** 2 / 10000.0
     for (r, c), conf in zip(offsets, probs.tolist()):
         if conf < THRESHOLD:
@@ -270,24 +286,163 @@ def score_tile(model, arr, gaul_region, x0, y_top, to_lonlat, regions,
         cy = y_top - (r + CROP_SIZE / 2) * SCALE
         lon, lat = to_lonlat.transform(cx, cy)
         district, region = locate(lon, lat, regions, districts)
-        features.append({
-            "type": "Feature",
-            "geometry": {"type": "Point",
-                         "coordinates": [round(lon, 6), round(lat, 6)]},
-            "properties": {
-                "confidence":  round(conf, 4),
-                "district":    district,
-                "region":      region,
-                "date":        str(today),
-                "area_ha":     round(area_ha, 2),
-                # One id per window and GAUL region, so the validator's
-                # (tile_id, date) de-duplication only drops genuine repeats.
-                "tile_id":     (f"{gaul_region.replace(' ', '')}"
-                                f"_E{int(x0 + c * SCALE)}_N{int(y_top - r * SCALE)}"),
-                "alert_level": "HIGH" if conf > 0.8 else "MEDIUM" if conf > 0.5 else "LOW",
-            },
+        rows.append({
+            "date":        str(today),
+            "lon":         round(lon, 6),
+            "lat":         round(lat, 6),
+            "confidence":  round(conf, 4),
+            # Table 2 tiers
+            "alert_level": "HIGH" if conf > 0.8 else "MEDIUM" if conf > 0.5 else "LOW",
+            "region":      region,
+            "district":    district,
+            "gaul_region": gaul_region,
+            "area_ha":     round(area_ha, 2),
+            "window_id":   (f"{gaul_region.replace(' ', '')}"
+                            f"_E{int(x0 + c * SCALE)}_N{int(y_top - r * SCALE)}"),
         })
-    return features
+    return rows
+
+
+# ── Context: forest reserves and rivers ──────────────────────────────────────
+def forest_reserves():
+    return (ee.FeatureCollection(WDPA)
+            .filter(ee.Filter.eq("ISO3", "GHA"))
+            .filter(ee.Filter.eq("REALM", "Terrestrial"))
+            .filter(ee.Filter.inList("STATUS", ["Designated", "Inscribed"]))
+            .filter(ee.Filter.stringContains("DESIG_ENG", "Forest")))
+
+
+def rivers():
+    ghana = gaul_regions().geometry().bounds()
+    return (ee.FeatureCollection(RIVERS)
+            .filterBounds(ghana)
+            .filter(ee.Filter.lte("RIV_ORD", RIVER_MAX_ORDER)))
+
+
+def enrich(rows, chunk=2000):
+    """Add forest-reserve membership/name and distance to the nearest river.
+
+    A failure here leaves the fields empty; it never blocks the detections.
+    """
+    for row in rows:
+        row.update(in_forest_reserve="", reserve_name="", river_distance_m="")
+    if not rows:
+        return
+    try:
+        reserves = forest_reserves()
+        ids = reserves.aggregate_array("WDPAID").getInfo()
+        names = reserves.aggregate_array("NAME").getInfo()
+        reserve_names = {int(i): n for i, n in zip(ids, names)}
+        layers = (reserves.reduceToImage(["WDPAID"], ee.Reducer.first()).rename("wdpaid")
+                  .addBands(rivers().distance(RIVER_SEARCH_M, 10).rename("river_m")))
+        for start in range(0, len(rows), chunk):
+            part = rows[start:start + chunk]
+            points = ee.FeatureCollection([
+                ee.Feature(ee.Geometry.Point([r["lon"], r["lat"]]), {"i": start + k})
+                for k, r in enumerate(part)])
+            result = layers.reduceRegions(points, ee.Reducer.first(), scale=30).getInfo()
+            for f in result["features"]:
+                p = f["properties"]
+                row = rows[p["i"]]
+                wdpaid = p.get("wdpaid")
+                row["in_forest_reserve"] = int(wdpaid is not None)
+                row["reserve_name"] = reserve_names.get(int(wdpaid), "") if wdpaid is not None else ""
+                if p.get("river_m") is not None:
+                    row["river_distance_m"] = int(round(p["river_m"]))
+    except Exception as e:
+        print(f"⚠️  Context lookup failed, fields left empty: {str(e)[:200]}")
+
+
+def export_rivers_once():
+    """Save the main river network for the dashboard map, if not already saved."""
+    if RIVERS_PATH.exists():
+        return
+    try:
+        lines = rivers().map(lambda f: ee.Feature(f.geometry().simplify(100),
+                                                  {"order": f.get("RIV_ORD")}))
+        RIVERS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        RIVERS_PATH.write_text(json.dumps(lines.getInfo()))
+        print(f"✅ River network saved to {RIVERS_PATH}")
+    except Exception as e:
+        print(f"⚠️  Could not export rivers: {str(e)[:200]}")
+
+
+# ── Output ────────────────────────────────────────────────────────────────────
+FIELDS = ["date", "lon", "lat", "confidence", "alert_level", "region", "district",
+          "gaul_region", "in_forest_reserve", "reserve_name", "river_distance_m",
+          "area_ha", "window_id"]
+RUN_FIELDS = ["date", "regions", "tiles", "tiles_failed", "windows_scored",
+              "windows_skipped", "detections", "minutes"]
+
+
+def write_outputs(rows, run, today):
+    DETECTIONS_DIR.mkdir(parents=True, exist_ok=True)
+    path = DETECTIONS_DIR / f"{today}.csv.gz"
+    with gzip.open(path, "wt", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    cutoff = today - datetime.timedelta(days=RETENTION_DAYS)
+    for old in DETECTIONS_DIR.glob("*.csv.gz"):
+        if datetime.date.fromisoformat(old.name[:10]) < cutoff:
+            old.unlink()
+            print(f"  Removed {old.name} (older than {RETENTION_DAYS} days)")
+
+    log = []
+    if RUNS_LOG.exists():
+        with open(RUNS_LOG, newline="") as f:
+            log = [r for r in csv.DictReader(f)
+                   if datetime.date.fromisoformat(r["date"]) >= cutoff and r["date"] != str(today)]
+    log.append(run)
+    with open(RUNS_LOG, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=RUN_FIELDS)
+        writer.writeheader()
+        writer.writerows(log)
+    print(f"✅ Saved {len(rows)} detections to {path}")
+
+
+# ── Tile loop ─────────────────────────────────────────────────────────────────
+def process_tiles(jobs, today, score, fetch=fetch_tile):
+    """Fetch tiles in parallel and score each as it arrives.
+
+    Only MAX_IN_FLIGHT tiles are requested or held at once, and each is
+    dropped once scored, so memory stays flat however many tiles there are.
+    """
+    features, failed = [], []
+    pending = iter(jobs)
+    in_flight = {}
+    done = 0
+    start = time.time()
+    with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        def submit_next():
+            job = next(pending, None)
+            if job is not None:
+                in_flight[pool.submit(fetch, *job, today)] = job
+
+        for _ in range(MAX_IN_FLIGHT):
+            submit_next()
+        while in_flight:
+            finished, _ = cf.wait(in_flight, return_when=cf.FIRST_COMPLETED)
+            for future in finished:
+                name, x0, y_top = in_flight.pop(future)
+                submit_next()
+                done += 1
+                try:
+                    arr = future.result()
+                except Exception as e:
+                    failed.append((name, x0, y_top))
+                    print(f"⚠️  {name} tile E{x0} N{y_top} failed: {str(e)[:200]}")
+                    continue
+                features.extend(score(arr, name, x0, y_top))
+                del arr
+                if done % 50 == 0 or done == len(jobs):
+                    elapsed = time.time() - start
+                    eta = elapsed / done * (len(jobs) - done)
+                    print(f"  {done}/{len(jobs)} tiles, {len(features)} detections, "
+                          f"{elapsed / 60:.1f} min elapsed, ~{eta / 60:.0f} min left",
+                          flush=True)
+    return features, failed
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -317,43 +472,35 @@ def main():
     print("=" * 60)
 
     stats = {"windows_scored": 0, "skipped_invalid": 0}
-    features, failed = [], []
     start = time.time()
-
-    with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = {pool.submit(fetch_tile, name, x, y, today): (name, x, y)
-                   for name, x, y in jobs}
-        for done, future in enumerate(cf.as_completed(futures), 1):
-            name, x0, y_top = futures[future]
-            try:
-                arr = future.result()
-            except Exception as e:
-                failed.append(futures[future])
-                print(f"⚠️  {name} tile E{x0} N{y_top} failed: {str(e)[:200]}")
-                continue
-            features.extend(score_tile(model, arr, name, x0, y_top, to_lonlat,
-                                       regions, districts, today, stats))
-            if done % 50 == 0 or done == len(jobs):
-                elapsed = time.time() - start
-                eta = elapsed / done * (len(jobs) - done)
-                print(f"  {done}/{len(jobs)} tiles, {len(features)} detections, "
-                      f"{elapsed / 60:.1f} min elapsed, ~{eta / 60:.0f} min left",
-                      flush=True)
-
-    with open(OUTPUT_PATH, "w") as f:
-        json.dump({"type": "FeatureCollection", "features": features}, f)
-
+    features, failed = process_tiles(
+        jobs, today,
+        lambda arr, name, x0, y_top: score_tile(model, arr, name, x0, y_top, to_lonlat,
+                                                regions, districts, today, stats))
+    minutes = (time.time() - start) / 60
     print("=" * 60)
     print(f"Tiles fetched     : {len(jobs) - len(failed)} / {len(jobs)}")
     print(f"Windows scored    : {stats['windows_scored']}")
     print(f"Windows skipped (>{MAX_INVALID_FRAC:.0%} invalid): {stats['skipped_invalid']}")
     print(f"Detections ≥ {THRESHOLD}  : {len(features)}")
-    print(f"Run time          : {(time.time() - start) / 60:.1f} min")
-    print(f"✅ Saved to {OUTPUT_PATH}")
+    print(f"Run time          : {minutes:.1f} min")
 
     if len(failed) > MAX_FAILED_FRACTION * len(jobs):
         sys.exit(f"❌ {len(failed)} tiles failed (over {MAX_FAILED_FRACTION:.0%}); "
                  "not publishing a partial map.")
+
+    enrich(features)
+    export_rivers_once()
+    write_outputs(features, {
+        "date": str(today),
+        "regions": ";".join(outlines),
+        "tiles": len(jobs),
+        "tiles_failed": len(failed),
+        "windows_scored": stats["windows_scored"],
+        "windows_skipped": stats["skipped_invalid"],
+        "detections": len(features),
+        "minutes": round(minutes, 1),
+    }, today)
 
 
 if __name__ == "__main__":
