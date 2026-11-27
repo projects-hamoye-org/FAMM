@@ -360,9 +360,13 @@ def export_rivers_once():
     try:
         lines = rivers().map(lambda f: ee.Feature(f.geometry().simplify(100),
                                                   {"order": f.get("RIV_ORD")}))
+        # Earth Engine returns at most 5,000 features per request, so page through.
+        total, page, features = lines.size().getInfo(), 2000, []
+        for offset in range(0, total, page):
+            features += ee.FeatureCollection(lines.toList(page, offset)).getInfo()["features"]
         RIVERS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        RIVERS_PATH.write_text(json.dumps(lines.getInfo()))
-        print(f"✅ River network saved to {RIVERS_PATH}")
+        RIVERS_PATH.write_text(json.dumps({"type": "FeatureCollection", "features": features}))
+        print(f"✅ River network saved to {RIVERS_PATH} ({len(features)} segments)")
     except Exception as e:
         print(f"⚠️  Could not export rivers: {str(e)[:200]}")
 
@@ -490,6 +494,10 @@ def main():
                  "not publishing a partial map.")
 
     enrich(features)
+    tiers = {t: sum(f["alert_level"] == t for f in features) for t in ("HIGH", "MEDIUM", "LOW")}
+    print(f"Alert levels      : HIGH {tiers['HIGH']}, MEDIUM {tiers['MEDIUM']}, LOW {tiers['LOW']}")
+    print(f"In forest reserves: {sum(f['in_forest_reserve'] == 1 for f in features)}")
+    print(f"River distance set: {sum(f['river_distance_m'] != '' for f in features)} / {len(features)}")
     export_rivers_once()
     write_outputs(features, {
         "date": str(today),
